@@ -1,0 +1,448 @@
+name: Build Smooth Player 2.0 APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create Android project
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SmoothPlayer"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          echo 'org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official' > gradle.properties
+          mkdir -p app/src/main/java/com/example/smoothplayer
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.smoothplayer"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.smoothplayer"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              val m = "1.4.1"
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.activity:activity-ktx:1.9.2")
+              implementation("androidx.media3:media3-common:$m")
+              implementation("androidx.media3:media3-exoplayer:$m")
+              implementation("androidx.media3:media3-ui:$m")
+              implementation("androidx.media3:media3-transformer:$m")
+              implementation("androidx.media3:media3-effect:$m")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:allowBackup="true" android:label="Smooth Player 2.0"
+              android:theme="@style/Theme.AppCompat.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/smoothplayer/MainActivity.kt <<'EOF'
+          package com.example.smoothplayer
+
+          import android.content.Context
+          import android.media.AudioManager
+          import android.media.MediaCodecList
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MimeTypes
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.effect.Presentation
+          import androidx.media3.exoplayer.DefaultRenderersFactory
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+          import androidx.media3.transformer.Composition
+          import androidx.media3.transformer.DefaultEncoderFactory
+          import androidx.media3.transformer.EditedMediaItem
+          import androidx.media3.transformer.Effects
+          import androidx.media3.transformer.ExportException
+          import androidx.media3.transformer.ExportResult
+          import androidx.media3.transformer.ProgressHolder
+          import androidx.media3.transformer.Transformer
+          import androidx.media3.transformer.VideoEncoderSettings
+          import androidx.media3.ui.AspectRatioFrameLayout
+          import androidx.media3.ui.PlayerView
+          import java.io.File
+          import kotlin.math.abs
+          import kotlin.math.min
+
+          @UnstableApi
+          class MainActivity : AppCompatActivity() {
+              private val TARGET_SHORT_SIDE = 1080
+              private val TARGET_BITRATE = 12_000_000
+              private data class VideoInfo(val mime:String,val w:Int,val h:Int,val dw:Int,val dh:Int,val fps:Int)
+
+              private lateinit var player:ExoPlayer
+              private lateinit var playerView:PlayerView
+              private lateinit var info:TextView
+              private lateinit var progress:ProgressBar
+              private lateinit var convert:Button
+              private lateinit var speedButton:Button
+              private lateinit var fitButton:Button
+              private lateinit var lockButton:Button
+              private lateinit var modeButton:Button
+              private var currentUri:Uri?=null
+              private var videoInfo:VideoInfo?=null
+              private var transformer:Transformer?=null
+              private var locked=false
+              private var smartMode=false
+              private var speedIndex=2
+              private val speeds=floatArrayOf(0.5f,0.75f,1f,1.25f,1.5f,2f,3f,4f)
+              private var fitIndex=0
+              private val handler=Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("smooth_player",Context.MODE_PRIVATE) }
+              private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+              private val videoPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){ uri ->
+                  if(uri!=null){
+                      runCatching { contentResolver.takePersistableUriPermission(uri,android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                      loadVideo(uri)
+                  }
+              }
+              private val subtitlePicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){ uri ->
+                  if(uri!=null){
+                      runCatching { contentResolver.takePersistableUriPermission(uri,android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                      currentUri?.let { play(it,uri,true) }
+                      Toast.makeText(this,"সাবটাইটেল যোগ হয়েছে",Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState:Bundle?){
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+                  val selector=MediaCodecSelector { mime,secure,tunnel ->
+                      val codecs=MediaCodecSelector.DEFAULT.getDecoderInfos(mime,secure,tunnel)
+                      codecs.filter { !it.softwareOnly }.ifEmpty { codecs }
+                  }
+                  val renderers=DefaultRenderersFactory(this).setMediaCodecSelector(selector).setEnableDecoderFallback(true)
+                  player=ExoPlayer.Builder(this,renderers).build()
+                  playerView.player=player
+                  playerView.keepScreenOn=true
+                  setupGestures()
+              }
+
+              private fun button(label:String,action:()->Unit)=Button(this).apply {
+                  text=label; textSize=11f; isAllCaps=false
+                  setOnClickListener { if(!locked || this===lockButton) action() }
+              }
+              private fun params()=LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f)
+
+              private fun buildUi(){
+                  val d=resources.displayMetrics.density
+                  fun px(v:Int)=(v*d).toInt()
+                  val root=LinearLayout(this).apply {
+                      orientation=LinearLayout.VERTICAL
+                      setPadding(px(5),px(5),px(5),px(5))
+                      setBackgroundColor(0xFF101114.toInt())
+                  }
+                  playerView=PlayerView(this).apply {
+                      resizeMode=AspectRatioFrameLayout.RESIZE_MODE_FIT
+                      useController=true
+                  }
+                  root.addView(playerView,LinearLayout.LayoutParams(-1,0,1f))
+                  info=TextView(this).apply {
+                      text="Smooth Player 2.0\nএকটি ভিডিও বাছুন"
+                      textSize=13f; setTextColor(0xFFFFFFFF.toInt())
+                      setPadding(px(8),px(7),px(8),px(7))
+                  }
+                  root.addView(info)
+                  progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+                      max=100; visibility=View.GONE
+                  }
+                  root.addView(progress,LinearLayout.LayoutParams(-1,-2))
+
+                  val r1=LinearLayout(this)
+                  val choose=button("ভিডিও বাছুন"){ videoPicker.launch(arrayOf("video/*")) }
+                  convert=button("Smart কপি"){ startConvert() }.apply { isEnabled=false }
+                  r1.addView(choose,params()); r1.addView(convert,params()); root.addView(r1)
+
+                  val r2=LinearLayout(this)
+                  speedButton=button("গতি 1.0x"){ cycleSpeed() }
+                  val subtitle=button("Subtitle"){ subtitlePicker.launch(arrayOf("application/x-subrip","text/*","application/octet-stream")) }
+                  fitButton=button("Screen: Fit"){ cycleFit() }
+                  r2.addView(speedButton,params()); r2.addView(subtitle,params()); r2.addView(fitButton,params()); root.addView(r2)
+
+                  val r3=LinearLayout(this)
+                  lockButton=button("লক"){ toggleLock() }
+                  modeButton=button("Mode: Original"){ toggleMode() }
+                  val gestureHelp=button("Gesture Help"){
+                      Toast.makeText(this,"বাম পাশে উপর/নিচে: ব্রাইটনেস | ডান পাশে: ভলিউম | আড়াআড়ি সোয়াইপ: ১০ সেকেন্ড Seek",Toast.LENGTH_LONG).show()
+                  }
+                  r3.addView(lockButton,params()); r3.addView(modeButton,params()); r3.addView(gestureHelp,params()); root.addView(r3)
+                  setContentView(root)
+              }
+
+              private fun loadVideo(uri:Uri){
+                  currentUri=uri
+                  videoInfo=readInfo(uri)
+                  val v=videoInfo
+                  info.text=if(v==null) "ভিডিওর তথ্য পড়া যায়নি; চালানোর চেষ্টা করছি…" else {
+                      val (hw,sw)=support(v)
+                      val status=when { hw->"হার্ডওয়্যার ডিকোডার পাওয়া গেছে"; sw->"সফটওয়্যার ডিকোডার আছে; আটকে যেতে পারে"; else->"এই কোডেক/রেজোলিউশনের ডিকোডার পাওয়া যায়নি" }
+                      "${v.dw}×${v.dh} • ${v.fps} FPS • ${v.mime}\n$status"
+                  }
+                  convert.isEnabled=v!=null
+                  play(uri)
+              }
+
+              private fun readInfo(uri:Uri):VideoInfo?{
+                  val ex=MediaExtractor()
+                  return try{
+                      ex.setDataSource(this,uri,null)
+                      var result:VideoInfo?=null
+                      for(i in 0 until ex.trackCount){
+                          val f=ex.getTrackFormat(i)
+                          val mime=f.getString(MediaFormat.KEY_MIME)?:continue
+                          if(!mime.startsWith("video/"))continue
+                          val w=f.getInteger(MediaFormat.KEY_WIDTH); val h=f.getInteger(MediaFormat.KEY_HEIGHT)
+                          val rot=runCatching{f.getInteger(MediaFormat.KEY_ROTATION)}.getOrDefault(0)
+                          val fps=runCatching{f.getInteger(MediaFormat.KEY_FRAME_RATE)}.getOrDefault(30)
+                          val swap=rot==90||rot==270
+                          result=VideoInfo(mime,w,h,if(swap)h else w,if(swap)w else h,fps); break
+                      }
+                      result
+                  }catch(_:Exception){null}finally{ex.release()}
+              }
+
+              private fun support(v:VideoInfo):Pair<Boolean,Boolean>{
+                  var hw=false; var sw=false
+                  for(c in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos){
+                      if(c.isEncoder||c.supportedTypes.none{it.equals(v.mime,true)})continue
+                      val vc=try{c.getCapabilitiesForType(v.mime).videoCapabilities}catch(_:Exception){null}?:continue
+                      val sizeOk=runCatching{
+                          vc.areSizeAndRateSupported(v.w,v.h,v.fps.toDouble())||vc.areSizeAndRateSupported(v.h,v.w,v.fps.toDouble())
+                      }.getOrDefault(vc.isSizeSupported(v.w,v.h))
+                      if(!sizeOk)continue
+                      val hardware=if(Build.VERSION.SDK_INT>=29)c.isHardwareAccelerated else !(c.name.startsWith("OMX.google.")||c.name.startsWith("c2.android."))
+                      if(hardware)hw=true else sw=true
+                  }
+                  return hw to sw
+              }
+
+              private fun play(uri:Uri,subtitle:Uri?=null,resume:Boolean=true){
+                  val builder=MediaItem.Builder().setUri(uri)
+                  if(subtitle!=null){
+                      val config=MediaItem.SubtitleConfiguration.Builder(subtitle)
+                          .setMimeType(MimeTypes.APPLICATION_SUBRIP).setLanguage("und")
+                          .setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+                      builder.setSubtitleConfigurations(listOf(config))
+                  }
+                  player.setMediaItem(builder.build()); player.prepare()
+                  if(resume){
+                      val position=prefs.getLong("resume_$uri",0L)
+                      if(position>3000L)player.seekTo(position)
+                  }
+                  player.setPlaybackSpeed(speeds[speedIndex])
+                  player.playWhenReady=true
+              }
+
+              private fun cycleSpeed(){
+                  speedIndex=(speedIndex+1)%speeds.size
+                  val s=speeds[speedIndex]; player.setPlaybackSpeed(s); speedButton.text="গতি ${s}x"
+              }
+              private fun cycleFit(){
+                  fitIndex=(fitIndex+1)%3
+                  val modes=intArrayOf(AspectRatioFrameLayout.RESIZE_MODE_FIT,AspectRatioFrameLayout.RESIZE_MODE_ZOOM,AspectRatioFrameLayout.RESIZE_MODE_FILL)
+                  playerView.resizeMode=modes[fitIndex]
+                  fitButton.text=arrayOf("Screen: Fit","Screen: Crop","Screen: Stretch")[fitIndex]
+              }
+              private fun toggleLock(){
+                  locked=!locked; playerView.useController=!locked
+                  lockButton.text=if(locked)"আনলক" else "লক"
+                  Toast.makeText(this,if(locked)"কন্ট্রোল লক" else "কন্ট্রোল আনলক",Toast.LENGTH_SHORT).show()
+              }
+              private fun toggleMode(){
+                  smartMode=!smartMode
+                  modeButton.text=if(smartMode)"Mode: Smart" else "Mode: Original"
+                  val v=videoInfo
+                  if(smartMode && v!=null){
+                      val (hardware,software)=support(v)
+                      if(!hardware && software){
+                          info.append("\\nSmart Mode: হার্ডওয়্যার ডিকোডার নেই; Smart কপি তৈরি করতে নিচের বোতাম চাপুন।")
+                      }else{
+                          info.append("\\nSmart Mode: মূল ভিডিও চালানো হচ্ছে; সমস্যা হলে Smart কপি ব্যবহার করুন।")
+                      }
+                  }else if(!smartMode){
+                      info.append("\\nOriginal Mode: মূল ভিডিও চালানো হচ্ছে।")
+                  }
+              }
+
+              private fun setupGestures(){
+                  var sx=0f; var sy=0f; var lastY=0f; var active=false; var horizontal=false
+                  val threshold=18f*resources.displayMetrics.density
+                  playerView.setOnTouchListener { _,e ->
+                      if(locked)return@setOnTouchListener true
+                      when(e.action){
+                          MotionEvent.ACTION_DOWN->{sx=e.x;sy=e.y;lastY=e.y;active=false;horizontal=false;true}
+                          MotionEvent.ACTION_MOVE->{
+                              val dx=e.x-sx; val dy=e.y-sy
+                              if(!active&&(abs(dx)>threshold||abs(dy)>threshold)){active=true;horizontal=abs(dx)>abs(dy)}
+                              if(active&&!horizontal){
+                                  val delta=lastY-e.y
+                                  if(sx<playerView.width/2f){
+                                      val a=window.attributes
+                                      val b=if(a.screenBrightness<0)0.5f else a.screenBrightness
+                                      a.screenBrightness=(b+delta/playerView.height).coerceIn(0.05f,1f)
+                                      window.attributes=a
+                                  }else{
+                                      val max=audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                      val cur=audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                      val change=(delta/playerView.height*max*2).toInt()
+                                      audio.setStreamVolume(AudioManager.STREAM_MUSIC,(cur+change).coerceIn(0,max),0)
+                                  }
+                                  lastY=e.y
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP->{
+                              if(!active){ playerView.showController(); true }
+                              else if(active&&horizontal){
+                                  val jump=if(e.x>sx)10000L else -10000L
+                                  val duration=player.duration
+                                  val target=(player.currentPosition+jump).coerceAtLeast(0L)
+                                  player.seekTo(if(duration>0)target.coerceAtMost(duration) else target)
+                                  true
+                              }else active
+                          }
+                          else->active
+                      }
+                  }
+              }
+
+              private fun savePosition(){
+                  currentUri?.let{prefs.edit().putLong("resume_$it",player.currentPosition).apply()}
+              }
+
+              private fun startConvert(){
+                  val uri=currentUri?:return; val v=videoInfo?:return
+                  if(transformer!=null){Toast.makeText(this,"কপি তৈরি হচ্ছে…",Toast.LENGTH_SHORT).show();return}
+                  val short=min(v.dw,v.dh)
+                  val scale=if(short>TARGET_SHORT_SIDE)TARGET_SHORT_SIDE.toDouble()/short else 1.0
+                  val outW=((v.dw*scale).toInt()/2)*2; val outH=((v.dh*scale).toInt()/2)*2
+                  val dir=getExternalFilesDir(Environment.DIRECTORY_MOVIES)?:filesDir
+                  val output=File(dir,"smooth_${System.currentTimeMillis()}.mp4")
+                  val encoder=DefaultEncoderFactory.Builder(this)
+                      .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(TARGET_BITRATE).build()).build()
+                  val t=Transformer.Builder(this).setVideoMimeType(MimeTypes.VIDEO_H264).setEncoderFactory(encoder)
+                      .addListener(object:Transformer.Listener{
+                          override fun onCompleted(composition:Composition,exportResult:ExportResult){
+                              finishConvert(); info.text="Smart কপি তৈরি হয়েছে: ${outW}×${outH}"
+                              play(Uri.fromFile(output),resume=false)
+                          }
+                          override fun onError(composition:Composition,exportResult:ExportResult,exportException:ExportException){
+                              finishConvert(); info.text="কপি তৈরি করা যায়নি: ${exportException.message}"
+                          }
+                      }).build()
+                  transformer=t
+                  val edited=EditedMediaItem.Builder(MediaItem.fromUri(uri)).setEffects(
+                      Effects(emptyList(),listOf(Presentation.createForWidthAndHeight(outW,outH,Presentation.LAYOUT_SCALE_TO_FIT)))
+                  ).build()
+                  player.pause(); progress.progress=0; progress.visibility=View.VISIBLE
+                  convert.isEnabled=false; info.text="Smart কপি তৈরি হচ্ছে… অ্যাপ খোলা রাখুন।"
+                  t.start(edited,output.absolutePath); handler.post(ticker)
+              }
+
+              private val ticker=object:Runnable{
+                  override fun run(){
+                      val t=transformer?:return
+                      val holder=ProgressHolder()
+                      if(t.getProgress(holder)==Transformer.PROGRESS_STATE_AVAILABLE){
+                          progress.progress=holder.progress; info.text="কপি তৈরি হচ্ছে… ${holder.progress}%"
+                      }
+                      handler.postDelayed(this,500)
+                  }
+              }
+              private fun finishConvert(){
+                  handler.removeCallbacks(ticker); transformer=null; progress.visibility=View.GONE
+                  convert.isEnabled=videoInfo!=null
+              }
+              override fun onStop(){savePosition();super.onStop();player.pause()}
+              override fun onDestroy(){
+                  savePosition();handler.removeCallbacks(ticker);transformer?.cancel();player.release();super.onDestroy()
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses || true
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Smooth-Player-2.0-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish APK release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: smooth-player-v2-build-${{ github.run_number }}
+          name: Smooth Player 2.0 build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
